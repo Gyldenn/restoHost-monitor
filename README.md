@@ -1,184 +1,142 @@
 # RestoHost Quality Monitoring System
 
-Sistema de monitoreo de calidad para el agente de voz de RestoHost en los restaurantes Baires Grill (BG Las Olas, BG Doral, BG Brickell).
+Quality monitoring for an LLM voice agent that answers phone calls for a restaurant group (Baires Grill: BG Las Olas, BG Doral, BG Brickell).
 
-El sistema genera llamadas sintéticas con un LLM, las clasifica automáticamente en capas (reglas determinísticas + LLM + HITL), calcula métricas de calidad en tiempo real y expone un dashboard de monitoreo.
+The system generates synthetic calls with an LLM, classifies each call's failures in three layers (deterministic rules → LLM judge → human-review policy), computes quality KPIs and alerts in real time, and shows everything in a monitoring dashboard.
+
+---
+
+## Why it is built this way
+
+- **Three-layer classifier.** Deterministic rules (R01–R10) always run: they are fast, free and predictable. The LLM judge only runs when the rules are inconclusive (confidence < 0.85 or a marker that needs reading the conversation). A human-review policy (H1–H9) then decides which calls a person should check. Without an LLM (CI, tests) the system falls back to the rules and sends ambiguous cases to human review.
+- **The LLM is never trusted blindly.** When rules and LLM agree, confidence is the max of both. When they disagree, the LLM label wins but confidence is capped at 0.50 (grey zone). When the rules were weak, the LLM label is capped at 0.80.
+- **Human review where errors are costly.** Besides the standard rules, H8 sends any error label with confidence < 0.55 to review (a missed real error costs more than an extra review), and H9 flags silent unnecessary transfers before they show up as operational cost.
+- **`silent_error_ratio`.** Share of errors that are *wrong information* or *incomplete tasks* where the customer showed no frustration. These are the agent's blind spot: complaint-based metrics (NPS, reviews) never see them, yet they have real impact (unconfirmed bookings, customers sent to a closed restaurant). A high ratio means the agent fails in ways nobody notices.
+- **Synthetic data with a purpose.** 60% of generated calls contain a failure, rotating through 7 failure types so short demos still trigger metrics and alerts; few-shot prompts use 4 examples sampled from 20 annotated real calls.
+
+Full design rationale, known limitations and next steps (in Spanish): [DECISIONS.md](./DECISIONS.md).
 
 ---
 
 ## Setup
 
-### Requisitos
-
-- **Python 3.10+** (el código usa sintaxis PEP 604: `str | None`). Probado con 3.13.
-
-### 1. Crear y activar entorno virtual
+Requires **Python 3.10+** (the code uses PEP 604 syntax: `str | None`). Tested with 3.13.
 
 ```bash
 cd restohost-monitor
 python3 -m venv .venv
 source .venv/bin/activate
-```
-
-### 2. Instalar dependencias
-
-```bash
 pip install -r requirements.txt
+cp .env.example .env   # then fill in GROQ_API_KEY
 ```
 
-### 3. Configurar credenciales
-
-```bash
-cp .env.example .env
-# Editar .env y completar GROQ_API_KEY
-```
-
-El archivo `.env` debe tener:
+`.env` must contain:
 
 ```
 GROQ_API_KEY=gsk_...
-GROQ_MODEL=llama-3.3-70b-versatile   # opcional, este es el default
-GENERATOR_BATCH_SIZE=5               # opcional
-GENERATOR_TEMPERATURE=0.9            # opcional
+GROQ_MODEL=llama-3.3-70b-versatile   # optional, this is the default
+GENERATOR_BATCH_SIZE=5               # optional
+GENERATOR_TEMPERATURE=0.9            # optional
 ```
 
 ---
 
-## Cómo correr
+## How to run
 
-### Modo batch (secuencial)
+### Batch mode (sequential)
 
-Genera N llamadas, las clasifica y calcula métricas, todo en secuencia:
+Generates N calls, classifies them and computes metrics, one step after the other:
 
 ```bash
 python main.py --mode batch --n 30
 ```
 
-### Modo stream (procesos paralelos)
+### Stream mode (parallel processes)
 
-Arranca generador, clasificador y motor de métricas como procesos separados. Cada módulo lee del JSONL del anterior en tiempo real:
+Starts the generator, classifier and metrics engine as separate processes. Each module reads the previous module's JSONL file as it grows:
 
 ```bash
 python main.py --mode stream --n 30
 ```
 
-### Saltearse el generador con llamadas externas
+### Skip the generator with your own calls
 
-Si ya tenés llamadas generadas (un `.jsonl` o `.json` con `CallRecord` válidos), podés saltearte el módulo 1 y avanzar directo al clasificador y métricas con `--input-calls`:
+If you already have calls (a `.jsonl` or `.json` file of valid `CallRecord`s), go straight to the classifier and metrics with `--input-calls`:
 
 ```bash
-# Modo batch sobre un archivo externo
-python main.py --mode batch --input-calls path/to/mis_llamadas.jsonl
-
-# Modo stream sobre un archivo externo (el clasificador hace tail-follow)
-python main.py --mode stream --input-calls path/to/mis_llamadas.jsonl
+python main.py --mode batch --input-calls path/to/my_calls.jsonl
+python main.py --mode stream --input-calls path/to/my_calls.jsonl   # the classifier tail-follows the file
 ```
 
-Cuando se pasa `--input-calls`, el flag `--n` se ignora y el generador no se ejecuta. El archivo debe contener `CallRecord` que validen contra el schema en `shared/models.py` (mismo formato que `data/calls_seed.json` o `data/generated_calls.jsonl`).
+With `--input-calls`, `--n` is ignored and the generator does not run. Records must validate against the schema in `shared/models.py` (same format as `data/calls_seed.json`).
 
-Luego, en otra terminal, abrir el dashboard:
+### Dashboard
+
+In another terminal:
 
 ```bash
 streamlit run dashboard/app.py
 ```
 
-o directamente correr 
-```bash
-streamlit run dashboard/app.py
-```
-y hacer click en "start" en "http://localhost:8501".
+Then open `http://localhost:8501` and click **Start**.
 
-
-
-El dashboard estará disponible en `http://localhost:8501`.
-
-### Correr módulos individualmente
+### Run modules one by one
 
 ```bash
-# Generar llamadas
 python -m generator.cli --n 20 --out data/generated_calls.jsonl
-
-# Clasificar (modo batch)
 python -m classifier.cli --input data/generated_calls.jsonl --output data/classified_calls.jsonl
-
-# Clasificar (modo stream, sigue el archivo)
 python -m classifier.cli --input data/generated_calls.jsonl --output data/classified_calls.jsonl --stream
-
-# Calcular métricas
 python -m metrics.cli --batch
 ```
 
 ---
 
-## Cómo correr los tests
+## Tests
 
 ```bash
 python3 -m pytest generator/tests/ classifier/tests/ metrics/tests/ dashboard/tests/ -v
 ```
 
-Los tests no requieren `GROQ_API_KEY` — el clasificador se ejecuta en modo offline (solo Capa 1, sin LLM).
-
-Para correr solo los tests de un módulo:
-
-```bash
-python3 -m pytest classifier/tests/ -v
-python3 -m pytest metrics/tests/ -v
-```
+Tests do not need `GROQ_API_KEY`: the classifier runs offline (layer 1 only, no LLM).
 
 ---
 
-## Estructura del proyecto
+## Project structure
 
 ```
 restohost-monitor/
-├── main.py                     # Orquestador del pipeline
+├── main.py                     # Pipeline orchestrator
 ├── requirements.txt
 ├── .env.example
-├── DECISIONS.md                # Decisiones de diseño
+├── DECISIONS.md                # Design decisions (Spanish)
 │
 ├── data/
-│   ├── calls_seed.json         # 20 llamadas reales anotadas
-│   ├── generated_calls.jsonl   # Llamadas sintéticas generadas (creado en runtime)
-│   ├── classified_calls.jsonl  # Clasificaciones (creado en runtime)
-│   ├── alerts.jsonl            # Alertas disparadas (creado en runtime)
-│   ├── current_metrics.json    # Snapshot de métricas actual (creado en runtime)
-│   └── review_state.json       # Estado de revisión humana (creado en runtime)
+│   ├── calls_seed.json         # 20 annotated real calls
+│   ├── generated_calls.jsonl   # Synthetic calls (created at runtime)
+│   ├── classified_calls.jsonl  # Classifications (created at runtime)
+│   ├── alerts.jsonl            # Fired alerts (created at runtime)
+│   ├── current_metrics.json    # Current metrics snapshot (created at runtime)
+│   └── review_state.json       # Human-review state (created at runtime)
 │
-├── shared/                     # Modelos, enums y utilidades compartidas
+├── shared/                     # Shared models, enums and utilities
 │   ├── models.py               # CallRecord, Classification, Alert, MetricsSnapshot, ReviewState
 │   ├── enums.py                # ErrorType, OutcomeCategory, Priority, AlertSeverity, ...
-│   ├── constants.py            # SMS_EXPECTED_MAP, THRESHOLDS, umbrales
-│   ├── llm_client.py           # Wrapper Groq con JSON mode y backoff
+│   ├── constants.py            # SMS_EXPECTED_MAP, THRESHOLDS
+│   ├── llm_client.py           # Groq wrapper with JSON mode and backoff
 │   └── io.py                   # append_event(), read_all(), tail_follow()
 │
-├── generator/                  # Módulo 1: generación de llamadas sintéticas
-│   ├── generator.py            # generate() — función pura, itera CallRecord
-│   ├── prompts.py              # SYSTEM_PROMPT y build_user_prompt()
-│   └── cli.py                  # Punto de entrada CLI
-│
-├── classifier/                 # Módulo 2: clasificación en 3 capas
-│   ├── classifier.py           # classify_call() — entry point
-│   ├── rules.py                # Capa 1: reglas R01-R10
-│   ├── llm_classifier.py       # Capa 2: análisis con LLM
-│   ├── human_review.py         # Capa 3: política HITL H1-H9
-│   └── cli.py
-│
-├── metrics/                    # Módulo 3: KPIs y alertas
-│   ├── engine.py               # MetricsEngine (stateful, deque maxlen=500)
-│   ├── kpis.py                 # Funciones puras: resolution_rate, error_rate, silent_error_ratio, ...
-│   ├── alerts.py               # check_alerts(), ALERT_RULES, dedup 300s
-│   └── cli.py
-│
-└── dashboard/                  # Módulo 4: Streamlit dashboard
-    ├── app.py                  # Entry point: streamlit run dashboard/app.py
-    ├── state.py                # Carga de datos, mark_reviewed(), start/stop pipeline
-    ├── components.py           # get_kpi_status(), priority_badge(), severity_color()
-    └── views/                  # health.py, errors.py, review_queue.py, explorer.py
+├── generator/                  # Module 1: synthetic call generation
+├── classifier/                 # Module 2: three-layer classification
+│   ├── rules.py                # Layer 1: rules R01–R10
+│   ├── llm_classifier.py       # Layer 2: LLM analysis
+│   └── human_review.py         # Layer 3: human-review policy H1–H9
+├── metrics/                    # Module 3: KPIs and alerts
+│   ├── kpis.py                 # resolution_rate, error_rate, silent_error_ratio, ...
+│   └── alerts.py               # check_alerts(), ALERT_RULES, 300 s dedup
+└── dashboard/                  # Module 4: Streamlit dashboard
 ```
 
----
-
-## Arquitectura del pipeline
+## Pipeline
 
 ```
 calls_seed.json
@@ -197,16 +155,4 @@ calls_seed.json
                                                      [dashboard]
 ```
 
-En modo stream, los módulos corren en paralelo y cada uno hace `tail_follow()` del JSONL del módulo anterior.
-
----
-
-## Decisiones de diseño
-
-Ver [DECISIONS.md](./DECISIONS.md) para justificaciones detalladas sobre:
-- Stack (Groq, JSONL, Pydantic)
-- Distribución del generador (60/40, temperatura 0.9, few-shot 4 ejemplos)
-- Diseño del clasificador en 3 capas (reglas + LLM + HITL)
-- Métrica propia `silent_error_ratio`
-- Política de dedup de alertas (300 s)
-- Limitaciones conocidas y mejoras futuras
+In stream mode the modules run in parallel and each one `tail_follow()`s the previous module's JSONL file.
